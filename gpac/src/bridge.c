@@ -59,6 +59,27 @@ void *gpac_rs_load(void *session, int32_t kind, const char *spec, int32_t *error
     return filter;
 }
 
+void *gpac_rs_load_bytes(void *session, const uint8_t *data, uint32_t size,
+    void **input, int32_t *error)
+{
+    /* The constructor opens an owner reference. Keep it even if source loading
+       fails: partial filters must be destroyed before this reference closes.
+       Subsequent opens get independent cursors over the same borrowed bytes. */
+    GF_FileIO *io = gf_fileio_from_mem("memory", data, size);
+    *input = io;
+    if (!io) {
+        *error = GF_OUT_OF_MEM;
+        return NULL;
+    }
+    return gpac_rs_load(session, 0, gf_fileio_url(io), error);
+}
+
+void gpac_rs_input_close(void *input)
+{
+    /* Final close destroys the owner object; do not call gf_fileio_del too. */
+    gf_fclose((FILE *) input);
+}
+
 int32_t gpac_rs_connect(void *source, void *destination)
 {
     return gf_filter_set_source(destination, source, NULL);

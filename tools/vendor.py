@@ -33,6 +33,19 @@ for version, checksum in RELEASES.items():
                         content = upstream.extractfile(member).read()
                         if name == "src/utils/os_divers.c":
                             content = content.replace(b"<WinSock2.h>", b"<winsock2.h>")
+                        if version == "26.07.0" and name == "src/isomedia/isom_store.c":
+                            # Dispatch buffered media before fast-start insertion.
+                            # Otherwise short outputs send moov before opening the sink.
+                            old = b"""			//write as non-seekable
+			e = WriteFlat(&mw, 0, movie->editFileMap->bs, GF_TRUE, GF_FALSE, moov_bs);
+"""
+                            assert content.count(old) == 1
+                            content = content.replace(old, b"""			//write as non-seekable
+			if (moov_bs) gf_bs_prevent_dispatch(movie->editFileMap->bs, GF_TRUE);
+			e = WriteFlat(&mw, 0, movie->editFileMap->bs, GF_TRUE, GF_FALSE, moov_bs);
+			//Release buffered media before dispatching out-of-band patches.
+			if (moov_bs) gf_bs_prevent_dispatch(movie->editFileMap->bs, GF_FALSE);
+""")
                         if version == "26.02.0" and name == "src/utils/os_config_init.c":
                             # Backport the native FreeBSD lookup from 26.07.0.
                             # /proc/self/exe is Linux-only; readlink's -1 became

@@ -21,6 +21,23 @@ Source modifications, reproduced by the script:
   into 26.02.0's `src/utils/os_config_init.c`. The older implementation uses
   Linux's `/proc/self/exe` and converts `readlink` failure to an unsigned buffer
   index, crashing during initialization on FreeBSD without Linux procfs.
+- In 26.07.0's `src/isomedia/isom_store.c`, release buffered media before
+  dispatching fast-start metadata insertion. With small callback-based outputs,
+  `WriteToFile` previously sent the insertion before the first media block; the
+  file sink discarded the metadata because it had not opened yet. A balanced
+  `gf_bs_prevent_dispatch` pair around final serialization flushes buffered media
+  before patches, without changing public APIs or other storage modes. This is
+  applied only to the release used by the Rust runtime, not the 26.02.0 archive.
+
+The fast-start failure was also reproduced on upstream master
+`63e5de7def86295db2232ee777f1d4d965c91ea8`, using this helper's build profile and a
+raw C graph: file source `gpac/tests/fixtures/tone.aac` → `mp4mx:store=fstart` →
+file destination, zero workers, lock-free scheduler, `NO_IMPLICIT | FULL_LINK`.
+`gf_fs_run` returned EOS and both recorded error statuses were zero, but the
+sink logged discarded bytes and the result lacked `moov`. The regression in
+`cargo test -p gpac --test interface` exercises the same four-sample input through
+memory endpoints, checks that `moov` precedes `mdat`, and remuxes back to verify
+every sample. It fails without the patch and passes with it.
 
 Build output replaces `configuration.h` and supplies `revision.h`. QuickJS
 sources/headers remain in the source subset but its objects are not compiled.

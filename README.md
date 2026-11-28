@@ -4,7 +4,8 @@ Rust source builds and an experimental session-owned interface to
 [GPAC](https://github.com/gpac/gpac).
 
 - [`gpac`](gpac/README.md): thread-confined runtime, explicit filter graphs,
-  stepped execution, cancellation, and a remux example, using bundled 26.07.0.
+  stepped execution, cancellation, owned byte inputs and bounded memory outputs,
+  using bundled 26.07.0.
 - [`gpac-src`](gpac-src/README.md): vendored static libraries and matching headers.
 - `tests/build-test`: public C header, link, version/ABI, pointer-width, endian,
   and filter-session smoke tests for both releases.

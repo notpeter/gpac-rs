@@ -49,6 +49,24 @@ mod ffi {
             spec: *const c_char,
             error: *mut i32,
         ) -> *mut c_void;
+        pub fn gpac_rs_load_bytes(
+            session: *mut c_void,
+            data: *const u8,
+            size: u32,
+            input: *mut *mut c_void,
+            error: *mut i32,
+        ) -> *mut c_void;
+        pub fn gpac_rs_input_close(input: *mut c_void);
+        pub fn gpac_rs_load_output(
+            session: *mut c_void,
+            name: *const c_char,
+            limit: usize,
+            output: *mut *mut c_void,
+            error: *mut i32,
+        ) -> *mut c_void;
+        pub fn gpac_rs_output_status(output: *mut c_void) -> i32;
+        pub fn gpac_rs_output_data(output: *mut c_void, size: *mut usize) -> *const u8;
+        pub fn gpac_rs_output_del(output: *mut c_void);
         pub fn gpac_rs_connect(source: *mut c_void, destination: *mut c_void) -> i32;
         pub fn gpac_rs_step(session: *mut c_void) -> i32;
         pub fn gpac_rs_cancel(session: *mut c_void) -> i32;
@@ -75,7 +93,15 @@ pub enum Error {
     ReservedPathCharacter(char),
     /// Resolving a relative path failed.
     Path(std::io::Error),
-    /// A native object could not be allocated.
+    /// A byte input exceeds the native memory-file limit of `u32::MAX` bytes.
+    InputTooLarge,
+    /// A memory-output extension is not 1–9 ASCII alphanumeric characters.
+    InvalidOutputFormat,
+    /// A memory-output limit exceeds `isize::MAX`.
+    InvalidOutputLimit,
+    /// A memory output attempted to write or seek beyond its byte limit.
+    OutputLimitExceeded { limit: usize },
+    /// A buffer or native object could not be allocated.
     Allocation,
     /// The session has already failed and cannot be resumed.
     SessionFailed,
@@ -96,7 +122,17 @@ impl fmt::Display for Error {
             Self::NonUtf8Path => f.write_str("GPAC paths must be valid UTF-8"),
             Self::ReservedPathCharacter(c) => write!(f, "unsupported GPAC path character: {c:?}"),
             Self::Path(e) => write!(f, "could not resolve path: {e}"),
-            Self::Allocation => f.write_str("GPAC could not allocate a native object"),
+            Self::InputTooLarge => f.write_str("GPAC memory inputs cannot exceed u32::MAX bytes"),
+            Self::InvalidOutputFormat => {
+                f.write_str("memory output format must be 1–9 ASCII alphanumeric characters")
+            }
+            Self::InvalidOutputLimit => {
+                f.write_str("memory output limit cannot exceed isize::MAX bytes")
+            }
+            Self::OutputLimitExceeded { limit } => {
+                write!(f, "memory output exceeded its {limit}-byte limit")
+            }
+            Self::Allocation => f.write_str("could not allocate a GPAC object or output buffer"),
             Self::SessionFailed => f.write_str("the GPAC session has already failed"),
             Self::Native { operation, code } => {
                 // SAFETY: the bridge returns a static string for any GF_Err code;
@@ -196,13 +232,15 @@ impl Runtime {
         // GPAC can silently ignore entirely unlinked endpoints, even with
         // FULL_LINK. Reject this before loading can create/truncate output files.
         for (index, node) in graph.nodes.iter().enumerate() {
-            let connected = match node.kind {
-                0 => graph.links.iter().any(|&(source, _)| source == index),
-                1 => graph
+            let connected = match node {
+                Node::Source(_) | Node::Bytes(_) => {
+                    graph.links.iter().any(|&(source, _)| source == index)
+                }
+                Node::Destination(_) | Node::Capture { .. } => graph
                     .links
                     .iter()
                     .any(|&(_, destination)| destination == index),
-                _ => true, // named filters can be standalone sources/servers
+                Node::Filter(_) => true, // named filters can be standalone sources/servers
             };
             if !connected {
                 return Err(Error::UnconnectedEndpoint { index });
@@ -211,20 +249,70 @@ impl Runtime {
         // SAFETY: self retains the initialized runtime on this thread.
         let native =
             NonNull::new(unsafe { ffi::gpac_rs_session_new() }).ok_or(Error::Allocation)?;
-        let session = Session {
-            native,
+        let mut session = Session {
+            native: Some(native),
             state: State::Ready,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
             _runtime: Rc::clone(&self.inner),
             _graph: graph,
         };
         let mut filters = Vec::with_capacity(session._graph.nodes.len());
-        for node in &session._graph.nodes {
+        for (index, node) in session._graph.nodes.iter().enumerate() {
             let mut code = 0;
-            // SAFETY: native is owned by session. The bridge copies the string
-            // before calling GPAC; filters remain native-owned during setup.
+            // SAFETY: the session owns native and retains all strings/bytes.
+            // Byte sizes were checked before insertion; backing allocations
+            // never move or mutate. Register even partially loaded memory inputs
+            // before checking errors, so they outlive native session destruction.
             let filter = unsafe {
-                ffi::gpac_rs_load(native.as_ptr(), node.kind, node.spec.as_ptr(), &mut code)
+                match node {
+                    Node::Bytes(bytes) => {
+                        let mut input = std::ptr::null_mut();
+                        let filter = ffi::gpac_rs_load_bytes(
+                            native.as_ptr(),
+                            bytes.as_ptr(),
+                            bytes.len() as u32,
+                            &mut input,
+                            &mut code,
+                        );
+                        if let Some(input) = NonNull::new(input) {
+                            session.inputs.push(input);
+                        }
+                        filter
+                    }
+                    Node::Source(spec) => {
+                        ffi::gpac_rs_load(native.as_ptr(), 0, spec.as_ptr(), &mut code)
+                    }
+                    Node::Destination(spec) => {
+                        ffi::gpac_rs_load(native.as_ptr(), 1, spec.as_ptr(), &mut code)
+                    }
+                    Node::Capture { name, limit } => {
+                        let mut output = std::ptr::null_mut();
+                        let filter = ffi::gpac_rs_load_output(
+                            native.as_ptr(),
+                            name.as_ptr(),
+                            *limit,
+                            &mut output,
+                            &mut code,
+                        );
+                        if let Some(native) = NonNull::new(output) {
+                            session.outputs.push(Capture {
+                                node: NodeId {
+                                    identity: Rc::clone(&session._graph.identity),
+                                    index,
+                                },
+                                native,
+                                limit: *limit,
+                            });
+                        }
+                        filter
+                    }
+                    Node::Filter(spec) => {
+                        ffi::gpac_rs_load(native.as_ptr(), 2, spec.as_ptr(), &mut code)
+                    }
+                }
             };
+            session.check_outputs()?;
             check(code, "load filter")?;
             filters.push(NonNull::new(filter).ok_or(Error::Allocation)?);
         }
@@ -262,9 +350,12 @@ pub struct Graph {
     links: Vec<(usize, usize)>,
 }
 
-struct Node {
-    kind: i32,
-    spec: CString,
+enum Node {
+    Source(CString),
+    Destination(CString),
+    Filter(CString),
+    Bytes(Box<[u8]>),
+    Capture { name: CString, limit: usize },
 }
 
 /// A setup-only node identifier. It carries graph identity, never a C pointer.
@@ -284,30 +375,74 @@ impl Graph {
     /// Currently requires UTF-8 and rejects `:`, `#`, `?`, `%` rather than silently
     /// interpreting them as options/URL escapes (Windows drive colons allowed).
     pub fn source(&mut self, path: impl AsRef<Path>) -> Result<NodeId, Error> {
-        Ok(self.add(0, path_string(path.as_ref())?))
+        Ok(self.add(Node::Source(path_string(path.as_ref())?)))
+    }
+
+    /// Add a complete, owned byte input, with format detected from its contents.
+    ///
+    /// Passing a `Vec<u8>` transfers ownership; passing a slice copies it. Bytes
+    /// remain alive and immutable until after native session teardown. No input
+    /// file is created, but initialization, other filters and intermediates may
+    /// still access the filesystem. Does not support sibling resources such as
+    /// files referenced by manifests, or incremental input.
+    ///
+    /// Limited to `u32::MAX` bytes by GPAC's built-in memory file. Its seek support
+    /// is narrower than `std::io::Seek`: negative relative seeks are unsupported.
+    pub fn source_bytes(&mut self, bytes: impl Into<Vec<u8>>) -> Result<NodeId, Error> {
+        let bytes = bytes.into();
+        u32::try_from(bytes.len()).map_err(|_| Error::InputTooLarge)?;
+        Ok(self.add(Node::Bytes(bytes.into_boxed_slice())))
     }
 
     /// Add a local output path; uses the same restrictions as [`Self::source`].
     /// Existing files can be overwritten; GPAC may create parent directories.
     pub fn destination(&mut self, path: impl AsRef<Path>) -> Result<NodeId, Error> {
-        Ok(self.add(1, path_string(path.as_ref())?))
+        Ok(self.add(Node::Destination(path_string(path.as_ref())?)))
+    }
+
+    /// Capture a single output file in memory, selected by extension (`"m4a"`,
+    /// `"aac"`, etc.). The format must be 1–9 ASCII alphanumeric characters.
+    ///
+    /// `max_bytes` bounds this capture's native byte-buffer capacity and length,
+    /// not total GPAC memory. Zero is allowed; limits above `isize::MAX` are not.
+    /// Reads, seeks, patching and independent reopen cursors are supported, but
+    /// attempts to create additional files fail. No output file is created by
+    /// this sink; other filters/initialization/intermediates may still use files.
+    ///
+    /// Retrieve the final bytes with [`Outputs::take`] after [`Session::run`].
+    /// Retrieval copies GPAC-allocated storage into a Rust-owned `Vec<u8>`;
+    /// both allocations coexist during the copy. Cancel/drop discard the bytes.
+    pub fn destination_bytes(&mut self, format: &str, max_bytes: usize) -> Result<NodeId, Error> {
+        if format.is_empty()
+            || format.len() > 9
+            || !format.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return Err(Error::InvalidOutputFormat);
+        }
+        if max_bytes > isize::MAX as usize {
+            return Err(Error::InvalidOutputLimit);
+        }
+        Ok(self.add(Node::Capture {
+            name: cstring(&format!("memory.{format}"))?,
+            limit: max_bytes,
+        }))
     }
 
     /// Add a GPAC source URL, including its native option syntax if needed.
     /// Unlike `source`, this is not a literal-path interface or an access policy.
     pub fn source_url(&mut self, url: &str) -> Result<NodeId, Error> {
-        Ok(self.add(0, cstring(url)?))
+        Ok(self.add(Node::Source(cstring(url)?)))
     }
 
     /// Add a GPAC destination URL, including native options. May overwrite files.
     pub fn destination_url(&mut self, url: &str) -> Result<NodeId, Error> {
-        Ok(self.add(1, cstring(url)?))
+        Ok(self.add(Node::Destination(cstring(url)?)))
     }
 
     /// Add a named filter and optional GPAC options, e.g. `mp4mx:frag`.
     /// This is the native filter grammar, not shell syntax; no process is spawned.
     pub fn filter(&mut self, specification: &str) -> Result<NodeId, Error> {
-        Ok(self.add(2, cstring(specification)?))
+        Ok(self.add(Node::Filter(cstring(specification)?)))
     }
 
     /// Connect source → destination. IDs from other graphs are rejected.
@@ -321,9 +456,9 @@ impl Graph {
         Ok(())
     }
 
-    fn add(&mut self, kind: i32, spec: CString) -> NodeId {
+    fn add(&mut self, node: Node) -> NodeId {
         let index = self.nodes.len();
-        self.nodes.push(Node { kind, spec });
+        self.nodes.push(node);
         NodeId {
             identity: Rc::clone(&self.identity),
             index,
@@ -347,14 +482,39 @@ pub enum Progress {
     Complete,
 }
 
+/// Finalized, Rust-owned memory outputs. These do not retain the GPAC runtime.
+#[derive(Debug, Default)]
+pub struct Outputs {
+    bytes: Vec<(NodeId, Vec<u8>)>,
+}
+
+impl Outputs {
+    /// Take an output once. Returns `None` for a foreign graph, non-memory node,
+    /// or output already taken. Returned bytes may move to another thread.
+    pub fn take(&mut self, node: &NodeId) -> Option<Vec<u8>> {
+        let index = self.bytes.iter().position(|(id, _)| {
+            id.index == node.index && Rc::ptr_eq(&id.identity, &node.identity)
+        })?;
+        Some(self.bytes.swap_remove(index).1)
+    }
+}
+
+struct Capture {
+    node: NodeId,
+    native: NonNull<c_void>,
+    limit: usize,
+}
+
 /// Owns a native session and retains the runtime through native teardown.
 ///
 /// Dropping an unfinished session cancels without flushing: output may be partial
 /// or invalid. Use [`Self::run`] to finish processing and report native errors.
 /// This is an in-process, thread-confined runner, not an async I/O runtime.
 pub struct Session {
-    native: NonNull<c_void>,
+    native: Option<NonNull<c_void>>,
     state: State,
+    inputs: Vec<NonNull<c_void>>,
+    outputs: Vec<Capture>,
     _runtime: Rc<RuntimeInner>,
     _graph: Graph,
 }
@@ -369,7 +529,11 @@ impl Session {
             State::Ready => {}
         }
         // SAFETY: exclusive access to a live native session on its owner thread.
-        let code = unsafe { ffi::gpac_rs_step(self.native.as_ptr()) };
+        let code = unsafe { ffi::gpac_rs_step(self.native.unwrap().as_ptr()) };
+        if let Err(error) = self.check_outputs() {
+            self.state = State::Failed;
+            return Err(error);
+        }
         match code {
             0 => Ok(Progress::Pending),
             1 => {
@@ -388,10 +552,33 @@ impl Session {
 
     /// Run to end of stream and destroy the session before returning.
     /// Live/network sources may never finish. Error checking covers run/connection/
-    /// process statuses, not every native finalizer (which can report only via logs).
-    pub fn run(mut self) -> Result<(), Error> {
+    /// process statuses and memory-sink errors through finalization, not every
+    /// native finalizer (which can report only via logs for other resource types).
+    /// Returns memory captures keyed by their graph nodes, or no captures for a
+    /// file-only graph. Outputs are copied after native teardown and memory-sink
+    /// error checks. Success does not guarantee that the media itself is valid.
+    pub fn run(mut self) -> Result<Outputs, Error> {
         while self.step()? != Progress::Complete {}
-        Ok(())
+        self.close_native();
+        self.check_outputs()?;
+        let mut outputs = Outputs::default();
+        for capture in &self.outputs {
+            let mut size = 0;
+            // SAFETY: native session deletion has completed, so no further writes
+            // can occur. Capture storage remains live until this Session drops.
+            let data = unsafe { ffi::gpac_rs_output_data(capture.native.as_ptr(), &mut size) };
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(size)
+                .map_err(|_| Error::Allocation)?;
+            if size != 0 {
+                // SAFETY: C reports initialized bytes within its retained buffer;
+                // successful reservation also proves size fits Rust slice limits.
+                bytes.extend_from_slice(unsafe { std::slice::from_raw_parts(data, size) });
+            }
+            outputs.bytes.push((capture.node.clone(), bytes));
+        }
+        Ok(outputs)
     }
 
     /// Cancel and destroy without flushing. Partial output is not removed.
@@ -399,23 +586,54 @@ impl Session {
     pub fn cancel(mut self) -> Result<(), Error> {
         // SAFETY: this owns a live session; Drop performs the final native delete.
         check(
-            unsafe { ffi::gpac_rs_cancel(self.native.as_ptr()) },
+            unsafe { ffi::gpac_rs_cancel(self.native.unwrap().as_ptr()) },
             "cancel session",
         )?;
         self.state = State::Complete;
         Ok(())
     }
+
+    fn check_outputs(&self) -> Result<(), Error> {
+        for capture in &self.outputs {
+            // SAFETY: capture state is retained through native finalization.
+            let code = unsafe { ffi::gpac_rs_output_status(capture.native.as_ptr()) };
+            if code == 1 {
+                return Err(Error::OutputLimitExceeded {
+                    limit: capture.limit,
+                });
+            }
+            check(code, "capture output")?;
+        }
+        Ok(())
+    }
+
+    fn close_native(&mut self) {
+        if let Some(native) = self.native.take() {
+            // SAFETY: take prevents repeated deletion; all callback resources
+            // and graph allocations remain alive through abort and finalization.
+            unsafe {
+                if !matches!(self.state, State::Complete) {
+                    ffi::gpac_rs_cancel(native.as_ptr());
+                }
+                ffi::gpac_rs_session_del(native.as_ptr());
+            }
+        }
+    }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        // SAFETY: this is the only owner. All graph strings and the runtime are
-        // still alive; no Rust callback state or native pointer escapes exist.
+        self.close_native();
+        // SAFETY: this is the only owner. Native finalizers must finish before
+        // closing memory-file owners, and those close before graph bytes or the
+        // runtime are dropped. No native input URL or pointer escapes to callers.
         unsafe {
-            if !matches!(self.state, State::Complete) {
-                ffi::gpac_rs_cancel(self.native.as_ptr());
+            for input in &self.inputs {
+                ffi::gpac_rs_input_close(input.as_ptr());
             }
-            ffi::gpac_rs_session_del(self.native.as_ptr());
+            for output in &self.outputs {
+                ffi::gpac_rs_output_del(output.native.as_ptr());
+            }
         }
     }
 }
