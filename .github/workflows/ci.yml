@@ -65,12 +65,15 @@ jobs:
       - uses: vmactions/freebsd-vm@c46abacb49f09938ca4e1702d15d836285d694cc # v1.5.9
         with:
           release: "14.3"
-          prepare: pkg install -y rust
+          prepare: pkg install -y rust gdb
           run: |
             set -eu
             rustc -vV
             cargo test --locked --workspace
-            cargo test --locked --workspace --all-features
+            if ! cargo test --locked --workspace --all-features; then
+              CARGO_TARGET_X86_64_UNKNOWN_FREEBSD_RUNNER='gdb -batch -ex=run -ex=bt --args' cargo test --locked --workspace --all-features -- --nocapture
+              exit 1
+            fi
 
   omnios:
     runs-on: ubuntu-latest

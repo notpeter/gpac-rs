@@ -1,5 +1,8 @@
 #ifndef _GF_CONFIG_H_
 #define _GF_CONFIG_H_
+#if defined(_WIN32) && !defined(WIN32)
+#define WIN32
+#endif
 #include <stdint.h>
 #define GPAC_CONFIGURATION "gpac-src: static, no optional external dependencies"
 #define GPAC_STATIC_BUILD
