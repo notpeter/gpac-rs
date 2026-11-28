@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Debian orb preparation, not a macOS setup script.
+start=$SECONDS
+missing=()
+for package in build-essential ca-certificates curl python3-venv qemu-user; do
+  if ! dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -q 'install ok installed'; then
+    missing+=("$package")
+  fi
+done
+if ((${#missing[@]})); then
+  sudo apt-get update
+  sudo apt-get install -y "${missing[@]}"
+fi
+if ! command -v rustup >/dev/null; then
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+fi
+export PATH="$HOME/.cargo/bin:$PATH"
+rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+rustup default stable
+rustup target add aarch64-unknown-linux-musl i686-unknown-linux-musl powerpc64-unknown-linux-musl x86_64-pc-windows-gnu
+
+zig_env="$HOME/.local/share/gpac-zig"
+if [[ ! -x "$zig_env/bin/python" ]]; then
+  python3 -m venv "$zig_env"
+fi
+"$zig_env/bin/pip" install --disable-pip-version-check ziglang==0.14.1
+zig_bin="$("$zig_env/bin/python" -c 'import pathlib, ziglang; print(pathlib.Path(ziglang.__file__).parent)')"
+export PATH="$zig_bin:$PATH"
+profile_line="export PATH=\"\$HOME/.cargo/bin:$zig_bin:\$PATH\""
+touch "$HOME/.bash_profile"
+if ! grep -Fqx "$profile_line" "$HOME/.bash_profile"; then
+  printf '\n%s\n' "$profile_line" >> "$HOME/.bash_profile"
+fi
+cargo install cargo-zigbuild --version 0.24.1 --locked
+cargo fetch --locked
+echo "Orb setup completed in $((SECONDS-start)) seconds"

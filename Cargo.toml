@@ -1,0 +1,8 @@
+[workspace]
+members = ["gpac-src", "tests/build-test"]
+default-members = ["gpac-src"]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+repository = "https://github.com/notpeter/gpac-rs"

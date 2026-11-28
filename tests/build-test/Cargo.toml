@@ -1,0 +1,12 @@
+[package]
+name = "gpac-build-test"
+version = "0.0.0"
+edition.workspace = true
+publish = false
+
+[features]
+gpac-26-02 = []
+
+[build-dependencies]
+gpac-src = { path = "../../gpac-src" }
+cc = "1"

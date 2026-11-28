@@ -1,0 +1,13 @@
+[package]
+name = "gpac-src"
+version = "0.1.0"
+edition.workspace = true
+repository.workspace = true
+description = "Vendored GPAC source builds for Rust build scripts"
+license = "MIT AND LGPL-2.1-or-later"
+include = ["src/**", "vendor/**", "README.md", "LICENSE-MIT"]
+
+[dependencies]
+cc = { version = "1", features = ["parallel"] }
+flate2 = "1"
+tar = "0.4"
