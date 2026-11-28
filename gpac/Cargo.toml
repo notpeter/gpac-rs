@@ -1,0 +1,13 @@
+[package]
+name = "gpac"
+version = "0.1.0"
+edition.workspace = true
+repository.workspace = true
+description = "Session-owned Rust interface to the GPAC filter engine"
+license = "MIT AND LGPL-2.1-or-later"
+links = "gpac"
+publish = false
+
+[build-dependencies]
+gpac-src = { path = "../gpac-src" }
+cc = "1"

@@ -44,7 +44,7 @@ jobs:
           "$RUNNER_TEMP/zig/bin/python" -c 'import pathlib, ziglang; print(pathlib.Path(ziglang.__file__).parent)' >> "$GITHUB_PATH"
           cargo install cargo-zigbuild --version 0.24.1 --locked
       - name: Compile and link test executable
-        run: cargo zigbuild --locked -p gpac-build-test --tests --target ${{ matrix.target }} --features "${{ matrix.features }}" --message-format=json > build.json
+        run: cargo zigbuild --locked -p gpac-build-test -p gpac --tests --target ${{ matrix.target }} --features "${{ matrix.features }}" --message-format=json > build.json
       - name: Run Linux tests under QEMU
         if: contains(matrix.target, 'linux')
         run: |
@@ -54,8 +54,10 @@ jobs:
             powerpc64-*) runner=qemu-ppc64 ;;
           esac
           mapfile -t tests < <(jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable' build.json)
-          test "${#tests[@]}" -eq 1
-          "$runner" "${tests[0]}"
+          test "${#tests[@]}" -ge 2
+          for executable in "${tests[@]}"; do
+            "$runner" "$executable"
+          done
 
   freebsd:
     runs-on: ubuntu-latest
@@ -112,4 +114,4 @@ jobs:
             echo "CARGO_TARGET_${key^^}_LINKER=$bin/${target}24-clang"
           } >> "$GITHUB_ENV"
       - name: Compile and link (no device runtime)
-        run: cargo test --locked -p gpac-build-test --no-run --target ${{ matrix.target }} --features "${{ matrix.features }}"
+        run: cargo test --locked -p gpac-build-test -p gpac --no-run --target ${{ matrix.target }} --features "${{ matrix.features }}"

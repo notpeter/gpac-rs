@@ -1,8 +1,10 @@
 # gpac-rs
 
-Rust build tooling for [GPAC](https://github.com/gpac/gpac). The initial scope is
-**building libgpac from source**, not designing Rust bindings or a runtime API.
+Rust source builds and an experimental session-owned interface to
+[GPAC](https://github.com/gpac/gpac).
 
+- [`gpac`](gpac/README.md): thread-confined runtime, explicit filter graphs,
+  stepped execution, cancellation, and a remux example, using bundled 26.07.0.
 - [`gpac-src`](gpac-src/README.md): vendored static libraries and matching headers.
 - `tests/build-test`: public C header, link, version/ABI, pointer-width, endian,
   and filter-session smoke tests for both releases.
@@ -21,5 +23,7 @@ cargo test --locked --workspace --all-features
 cargo package --locked -p gpac-src
 ```
 
-CI configuration is not a claim that every listed platform has passed. See the
-crate's [platform status](gpac-src/README.md#platforms) for validation limits.
+The runtime interface is an unpublished first pass, not a complete wrapper or
+sandbox. CI configuration is not a claim that every listed platform has passed.
+See the build helper's [platform status](gpac-src/README.md#platforms) and the
+runtime's [limits](gpac/README.md#limits) for validation and capability boundaries.

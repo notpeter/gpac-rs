@@ -90,6 +90,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpac"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "gpac-src",
+]
+
+[[package]]
 name = "gpac-build-test"
 version = "0.0.0"
 dependencies = [
