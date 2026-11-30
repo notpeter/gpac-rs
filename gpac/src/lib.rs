@@ -8,7 +8,8 @@
 //! # Runtime effects
 //!
 //! GPAC initialization changes process-global configuration, locale and logging.
-//! The ephemeral configuration used here **can still access the filesystem**.
+//! The ephemeral configuration used here **can still access the filesystem**
+//! and remove legacy GPAC configuration files.
 //! Native failures can terminate the process; `Result` does not contain C
 //! `exit`/`abort`, OOM, or crashes. This is not a sandbox for untrusted graphs or
 //! media. Coordinate any other native GPAC consumers: they must not initialize,
@@ -37,7 +38,7 @@ mod ffi {
     use super::{c_char, c_void};
 
     extern "C" {
-        pub fn gpac_rs_init() -> i32;
+        pub fn gpac_rs_init(temp_directory: *const c_char) -> i32;
         pub fn gpac_rs_close();
         pub fn gpac_rs_version() -> *const c_char;
         pub fn gpac_rs_error(code: i32) -> *const c_char;
@@ -196,12 +197,36 @@ struct RuntimeInner;
 impl Runtime {
     /// Acquire and initialize GPAC, or fail immediately if already acquired.
     pub fn new() -> Result<Self, Error> {
+        Self::initialize(None)
+    }
+
+    /// Initialize GPAC with an explicit directory for its temporary-file helper.
+    ///
+    /// The literal UTF-8 path is resolved to an absolute path now and copied by
+    /// GPAC. It applies to all sessions retaining this runtime. Keep the storage
+    /// available until those sessions are destroyed. This constructor does not
+    /// create or check the directory; native file opening may create missing
+    /// directories or fail later if storage is unavailable.
+    ///
+    /// This sets GPAC's `core/tmp`, not its download cache. It does not change
+    /// environment variables, redirect initialization, override filter-specific
+    /// paths, impose a storage quota, or restrict other filesystem access.
+    pub fn with_temp_directory(path: impl AsRef<Path>) -> Result<Self, Error> {
+        let path = std::path::absolute(path).map_err(Error::Path)?;
+        let path = cstring(path.to_str().ok_or(Error::NonUtf8Path)?)?;
+        Self::initialize(Some(&path))
+    }
+
+    fn initialize(temp_directory: Option<&CStr>) -> Result<Self, Error> {
         RUNTIME_IN_USE
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .map_err(|_| Error::RuntimeInUse)?;
         // SAFETY: the atomic lease serializes initialization and shutdown across
-        // all instances of this crate. No native children exist before init.
-        if let Err(error) = check(unsafe { ffi::gpac_rs_init() }, "initialize GPAC") {
+        // all instances of this crate. No native children exist before init. The
+        // optional C string lives through this call and GPAC copies its value.
+        // The bridge rolls back initialization if configuring the path fails.
+        let path = temp_directory.map_or(std::ptr::null(), CStr::as_ptr);
+        if let Err(error) = check(unsafe { ffi::gpac_rs_init(path) }, "initialize GPAC") {
             RUNTIME_IN_USE.store(false, Ordering::Release);
             return Err(error);
         }

@@ -102,6 +102,10 @@ fn graph_rejects_foreign_ids_and_ambiguous_strings() {
         use std::os::unix::ffi::OsStrExt;
         let invalid = std::ffi::OsStr::from_bytes(b"invalid-\xff.aac");
         assert!(matches!(first.source(invalid), Err(Error::NonUtf8Path)));
+        assert!(matches!(
+            Runtime::with_temp_directory(invalid),
+            Err(Error::NonUtf8Path)
+        ));
     }
 }
 
@@ -354,6 +358,181 @@ fn remux_preserves_samples_and_owns_native_lifetimes() -> Result<(), Box<dyn std
         }
     }
     drop(runtime);
+
+    // Memory endpoints do not prevent the interleaving muxer from spooling to
+    // disk. Observe an actual intermediate in the requested literal directory,
+    // including when the runtime handle and caller's path have been dropped.
+    let spool = scratch.0.join("spool #percent% é");
+    fs::create_dir(&spool)?;
+    for finish in ["run", "cancel", "drop"] {
+        let runtime = Runtime::with_temp_directory(spool.clone())?;
+        assert!(matches!(
+            Runtime::with_temp_directory(&scratch.0),
+            Err(Error::RuntimeInUse)
+        ));
+        let mut graph = Graph::new();
+        let source = graph.source_bytes(AAC)?;
+        let mux = graph.filter("mp4mx:store=inter")?;
+        let destination = graph.destination_bytes("m4a", 16_384)?;
+        graph.connect(&source, &mux)?;
+        graph.connect(&mux, &destination)?;
+        let mut session = runtime.session(graph)?;
+        drop(runtime);
+        let mut spooling = false;
+        for _ in 0..10_000 {
+            if fs::read_dir(&spool)?.next().transpose()?.is_some() {
+                spooling = true;
+                break;
+            }
+            if session.step()? == Progress::Complete {
+                break;
+            }
+        }
+        assert!(spooling, "muxer did not use the requested temp directory");
+        match finish {
+            "run" => {
+                let bytes = session.run()?.take(&destination).unwrap();
+                assert!(box_body(&bytes, b"mdat").ends_with(&payload));
+                assert!(!box_body(&bytes, b"moov").is_empty());
+            }
+            "cancel" => session.cancel()?,
+            _ => drop(session),
+        }
+        assert_eq!(fs::read_dir(&spool)?.count(), 0, "leaked muxer spool");
+    }
+    fs::remove_dir(&spool)?;
+
+    // An unusable configured directory must not silently fall back to OS temp.
+    // The next default runtime must not inherit the failed runtime's setting.
+    fs::write(&spool, b"not a directory")?;
+    for configured in [true, false] {
+        let runtime = if configured {
+            Runtime::with_temp_directory(&spool)?
+        } else {
+            Runtime::new()?
+        };
+        let mut graph = Graph::new();
+        let source = graph.source_bytes(AAC)?;
+        let mux = graph.filter("mp4mx:store=inter")?;
+        let destination = graph.destination_bytes("m4a", 16_384)?;
+        graph.connect(&source, &mux)?;
+        graph.connect(&mux, &destination)?;
+        let result = runtime.session(graph).and_then(|session| session.run());
+        if configured {
+            assert!(matches!(result, Err(Error::Native { code, .. }) if code < 0));
+            assert_eq!(fs::read(&spool)?, b"not a directory");
+        } else {
+            let bytes = result?.take(&destination).unwrap();
+            assert!(box_body(&bytes, b"mdat").ends_with(&payload));
+        }
+    }
     drop(Runtime::new()?);
+    Ok(())
+}
+
+// Apply the OS policy only in a child, before Runtime::new(), so this test cannot
+// restrict other tests or rely on GPAC having initialized before access is denied.
+#[cfg(target_os = "macos")]
+#[test]
+fn byte_remux_runs_with_filesystem_access_denied() -> Result<(), Box<dyn std::error::Error>> {
+    const CHILD: &str = "GPAC_RS_FILESYSTEM_TEST_CHILD";
+    const COMPLETE: &str = "GPAC filesystem-denied round trips complete";
+    if let Some(path) = std::env::var_os(CHILD) {
+        extern "C" {
+            fn sandbox_init(
+                profile: *const std::ffi::c_char,
+                flags: u64,
+                error: *mut *mut std::ffi::c_char,
+            ) -> i32;
+            fn sandbox_free_error(error: *mut std::ffi::c_char);
+        }
+        let mut error = std::ptr::null_mut();
+        // SAFETY: this disposable child owns the process policy. The string is
+        // static, and sandbox_init writes an optional owned diagnostic pointer.
+        let code = unsafe {
+            sandbox_init(
+                c"(version 1) (allow default) (deny file-read*) (deny file-write*)".as_ptr(),
+                0,
+                &mut error,
+            )
+        };
+        let message = if error.is_null() {
+            String::new()
+        } else {
+            // SAFETY: sandbox_init returns a NUL-terminated diagnostic, released
+            // with its matching OS deallocator after copying it into Rust.
+            unsafe {
+                let message = std::ffi::CStr::from_ptr(error)
+                    .to_string_lossy()
+                    .into_owned();
+                sandbox_free_error(error);
+                message
+            }
+        };
+        assert_eq!(code, 0, "could not activate OS sandbox: {message}");
+        let path = PathBuf::from(path);
+        // Controls distinguish genuine denial from a missing/unwritable file.
+        assert_eq!(
+            fs::read(&path).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        for path in [path.clone(), path.with_extension("new")] {
+            assert_eq!(
+                fs::write(path, b"changed").unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+        }
+
+        let runtime = Runtime::new()?;
+        for repetitions in [1, 1024] {
+            let input = AAC.repeat(repetitions);
+            for mode in ["flat", "fstart", "frag"] {
+                let mut graph = Graph::new();
+                let source = graph.source_bytes(input.as_slice())?;
+                let mux = graph.filter(&format!("mp4mx:store={mode}"))?;
+                let destination = graph.destination_bytes("m4a", input.len() * 4 + 65_536)?;
+                graph.connect(&source, &mux)?;
+                graph.connect(&mux, &destination)?;
+                let mp4 = runtime.session(graph)?.run()?.take(&destination).unwrap();
+
+                let mut graph = Graph::new();
+                let source = graph.source_bytes(mp4)?;
+                let destination = graph.destination_bytes("aac", input.len() * 2)?;
+                graph.connect(&source, &destination)?;
+                let output = runtime.session(graph)?.run()?.take(&destination).unwrap();
+                assert_eq!(aac_payloads(&output), aac_payloads(&input), "mode={mode}");
+            }
+        }
+        drop(runtime);
+        println!("{COMPLETE}");
+        return Ok(());
+    }
+
+    let scratch = Scratch::new();
+    let path = scratch.0.join("access-control");
+    fs::write(&path, b"unchanged")?;
+    fs::write(scratch.0.join(".gpacrc"), b"legacy config sentinel")?;
+    assert_eq!(fs::read(&path)?, b"unchanged");
+    let child = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "byte_remux_runs_with_filesystem_access_denied",
+            "--nocapture",
+        ])
+        .env(CHILD, &path)
+        .env("HOME", &scratch.0)
+        .output()?;
+    assert!(
+        child.status.success() && String::from_utf8_lossy(&child.stdout).contains(COMPLETE),
+        "sandboxed child failed:\n{}\n{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+    assert_eq!(fs::read(path)?, b"unchanged");
+    assert_eq!(
+        fs::read(scratch.0.join(".gpacrc"))?,
+        b"legacy config sentinel"
+    );
+    assert!(!scratch.0.join(".gpac").exists());
     Ok(())
 }

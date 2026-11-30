@@ -3,9 +3,17 @@
 #include <gpac/version.h>
 #include <stdint.h>
 
-int32_t gpac_rs_init(void)
+int32_t gpac_rs_init(const char *temp_directory)
 {
-    return gf_sys_init(GF_MemTrackerNone, "0");
+    GF_Err e = gf_sys_init(GF_MemTrackerNone, "0");
+    if (e != GF_OK) return e;
+    if (temp_directory) {
+        /* The option owns a copy, shared by this runtime's native sessions.
+           This is separate from the download cache and is not a sandbox. */
+        e = gf_opts_set_key("core", "tmp", temp_directory);
+        if (e != GF_OK) gf_sys_close();
+    }
+    return e;
 }
 
 void gpac_rs_close(void)
